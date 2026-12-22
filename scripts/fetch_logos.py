@@ -36,7 +36,7 @@ def run(args: list[str]) -> int:
             print(f"  = {sym}: already cached at {img_path}")
             ok.append(sym)
             continue
-        png = main._resolve_logo_sync(sym)
+        png = main._resolve_master_sync(sym)
         if png is None:
             print(f"  - {sym}: NOT FOUND")
             missing.append(sym)
