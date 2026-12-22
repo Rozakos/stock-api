@@ -1,5 +1,5 @@
 """Smoke test for /history/{symbol}?range=… — hits the locally running
-service so it exercises the real yfinance path. Service must be up on
+service so it exercises the real yfinance path. Skipped when nothing answers on
 STOCK_API_BASE (defaults to http://127.0.0.1:8001/stocks/api/v1)."""
 import os
 
@@ -17,6 +17,18 @@ HEADERS = {
     "Authorization": f"Bearer {TOKEN}",
     "User-Agent": "stock-api-tests/1.0",
 }
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _service_is_up() -> None:
+    try:
+        requests.get(BASE, headers=HEADERS, timeout=5)
+    except requests.ConnectionError:
+        # An address that was set on purpose must answer; the default may be off.
+        if "STOCK_API_BASE" in os.environ:
+            raise
+        pytest.skip(f"no stock-api service on {BASE}")
+
 
 RANGES: list[tuple[str, str]] = [
     ("1d",  "intraday"),
