@@ -4,6 +4,7 @@ import json
 import math
 import os
 import secrets
+import threading
 import time
 import urllib.request
 from collections import OrderedDict
@@ -301,12 +302,13 @@ def _load_hot_from_db() -> "OrderedDict[str, None]":
             FROM prices
             WHERE ts > %s
             GROUP BY symbol
-            ORDER BY MAX(ts) ASC
+            ORDER BY MAX(ts) DESC
             LIMIT %s
             """,
             (cutoff, HISTORY_MAX_HOT),
         )
-        return OrderedDict((r[0], None) for r in cur.fetchall())
+        # Newest last: the LRU evicts from the front.
+        return OrderedDict((r[0], None) for r in reversed(cur.fetchall()))
 
 
 def _fetch_minute_bars(symbol: str) -> list[tuple[datetime, float]]:
@@ -316,7 +318,7 @@ def _fetch_minute_bars(symbol: str) -> list[tuple[datetime, float]]:
     out: list[tuple[datetime, float]] = []
     for idx, row in hist.iterrows():
         v = row["Close"]
-        if v is None or (isinstance(v, float) and math.isnan(v)):
+        if v is None or not math.isfinite(float(v)):
             continue
         ts = idx.to_pydatetime()
         if ts.tzinfo is None:
@@ -328,7 +330,7 @@ def _fetch_minute_bars(symbol: str) -> list[tuple[datetime, float]]:
 
 
 def _tick_history_sync() -> None:
-    if _pool is None or not _hot:
+    if _pool is None:
         return
     rows: list[tuple[str, datetime, float]] = []
     for sym in list(_hot.keys()):
@@ -651,7 +653,7 @@ def _build_quote(symbol: str, raw_closes) -> dict:
     closes = [
         round(float(v), 4)
         for v in raw_closes
-        if v is not None and not (isinstance(v, float) and math.isnan(v))
+        if v is not None and math.isfinite(float(v))
     ]
     if len(closes) < 2:
         raise ValueError(f"not enough data points for {symbol}")
@@ -1283,9 +1285,15 @@ def _client_ip(request: Request) -> str:
 # In-memory per-IP creation timestamps (single uvicorn worker, so process-local
 # state is enough). ip -> list[epoch_seconds] within the trailing hour.
 _token_create_hits: dict[str, list[float]] = {}
+_token_create_lock = threading.Lock()
 
 
 def _rate_limit_create(ip: str):
+    with _token_create_lock:
+        _rate_limit_create_unlocked(ip)
+
+
+def _rate_limit_create_unlocked(ip: str):
     now = time.time()
     hits = [t for t in _token_create_hits.get(ip, []) if now - t < 3600]
     if len(hits) >= TOKEN_CREATE_PER_IP_HOURLY:
@@ -1307,6 +1315,7 @@ def create_token(body: TokenCreate, request: Request):
     label = (body.label or "").strip()[:100]
     # SELECT + INSERT in one transaction so the cap is enforced atomically.
     with _pool.connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('api_tokens_create'))")
         cur.execute("SELECT count(*) FROM api_tokens WHERE revoked_at IS NULL")
         if cur.fetchone()[0] >= TOKEN_MAX_ACTIVE:
             raise HTTPException(
@@ -1508,7 +1517,7 @@ def _prev_close_from_meta(ticker) -> float | None:
     meta = getattr(ticker, "history_metadata", None) or {}
     for key in ("chartPreviousClose", "previousClose"):
         v = meta.get(key)
-        if isinstance(v, (int, float)) and not (isinstance(v, float) and math.isnan(v)):
+        if isinstance(v, (int, float)) and math.isfinite(float(v)):
             return round(float(v), 4)
     return None
 
@@ -1525,7 +1534,7 @@ def _fetch_range(symbol: str, range_key: str, prepost: bool = False) -> dict:
     if not hist.empty:
         for idx, row in hist.iterrows():
             v = row["Close"]
-            if v is None or (isinstance(v, float) and math.isnan(v)):
+            if v is None or not math.isfinite(float(v)):
                 continue
             ts = idx.to_pydatetime()
             if ts.tzinfo is None:
