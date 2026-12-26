@@ -46,6 +46,8 @@ HISTORY_TICK_SECONDS = int(os.getenv("HISTORY_TICK_SECONDS", "60"))
 HISTORY_RETENTION_DAYS = int(os.getenv("HISTORY_RETENTION_DAYS", "30"))
 HISTORY_MAX_HOT = int(os.getenv("HISTORY_MAX_HOT", "8"))
 MARKET_TZ = ZoneInfo("America/New_York")
+DB_RETRY_SECONDS = 30
+DB_WAIT_SECONDS = 5             # longest a request waits for a connection
 
 # Background quote poller: refreshes the *active working set* (symbols any
 # device asked for recently) in batches, so upstream Yahoo load is bounded by
@@ -255,9 +257,8 @@ def _is_extended_open(now_utc: datetime | None = None) -> bool:
     return _market_state(now_utc) in ("PRE", "REGULAR", "POST")
 
 
-def _init_db() -> None:
-    assert _pool is not None
-    with _pool.connection() as conn, conn.cursor() as cur:
+def _init_db(pool: ConnectionPool) -> None:
+    with pool.connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS prices (
@@ -359,30 +360,63 @@ async def _history_loop() -> None:
         await asyncio.sleep(HISTORY_TICK_SECONDS)
 
 
+def _open_db() -> ConnectionPool:
+    """A pool with the tables in place; raises when the database is not there."""
+    pool = ConnectionPool(
+        DATABASE_URL, min_size=1, max_size=4, timeout=DB_WAIT_SECONDS, open=False
+    )
+    try:
+        pool.open(wait=True, timeout=10)
+        _init_db(pool)
+    except Exception:
+        pool.close()
+        raise
+    return pool
+
+
+def _connect_db() -> bool:
+    global _pool, _hot
+    try:
+        _pool = _open_db()
+    except Exception as exc:
+        print(f"[db] unavailable: {type(exc).__name__}", flush=True)
+        return False
+    print("[db] connected", flush=True)
+    try:
+        _hot = _load_hot_from_db()
+    except Exception:
+        pass
+    return True
+
+
+async def _db_loop() -> None:
+    """Keep trying until the database answers (it can be down at start). Once
+    open, the pool reconnects by itself."""
+    while _pool is None:
+        await asyncio.sleep(DB_RETRY_SECONDS)
+        await asyncio.to_thread(_connect_db)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _symbols, _pool, _hot
+    global _symbols
     _symbols = _load_cached_symbols()
 
     if DATABASE_URL:
-        try:
-            pool = ConnectionPool(DATABASE_URL, min_size=1, max_size=4, open=False)
-            pool.open(wait=True, timeout=10)
-            _pool = pool
-            await asyncio.to_thread(_init_db)
-            _hot = await asyncio.to_thread(_load_hot_from_db)
-        except Exception:
-            _pool = None
+        await asyncio.to_thread(_connect_db)
 
     symbols_task = asyncio.create_task(_refresh_loop())
     history_task = asyncio.create_task(_history_loop())
     quotes_task = asyncio.create_task(_quote_poll_loop())
+    db_task = asyncio.create_task(_db_loop()) if DATABASE_URL else None
     try:
         yield
     finally:
         symbols_task.cancel()
         history_task.cancel()
         quotes_task.cancel()
+        if db_task is not None:
+            db_task.cancel()
         if _pool is not None:
             _pool.close()
 
