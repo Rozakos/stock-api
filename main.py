@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo
 
 import yfinance as yf
@@ -556,7 +556,7 @@ def _coingecko_markets(bases: list[str]) -> dict[str, dict]:
     symbols are disambiguated by lowest market-cap rank."""
     if not bases:
         return {}
-    q = ",".join(sorted(set(bases)))
+    q = quote(",".join(sorted(set(bases))), safe=",")
     try:
         data = _coingecko_get(
             f"/coins/markets?vs_currency=usd&symbols={q}"
@@ -829,9 +829,10 @@ def _active_symbols() -> list[str]:
     """Most-recently-requested symbols still inside the active window, capped
     at QUOTE_MAX_ACTIVE. Prunes stale entries as a side effect."""
     cutoff = datetime.utcnow() - timedelta(seconds=QUOTE_ACTIVE_WINDOW)
-    for sym in [s for s, t in _active.items() if t < cutoff]:
+    # list() takes a snapshot: request threads add symbols while this runs.
+    for sym in [s for s, t in list(_active.items()) if t < cutoff]:
         _active.pop(sym, None)
-    ordered = sorted(_active.items(), key=lambda kv: kv[1], reverse=True)
+    ordered = sorted(list(_active.items()), key=lambda kv: kv[1], reverse=True)
     return [s for s, _ in ordered[:QUOTE_MAX_ACTIVE]]
 
 
