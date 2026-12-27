@@ -215,8 +215,21 @@ def _luminance(r: int, g: int, b: int) -> float:
     return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
 
 
-# Below this luminance a colour has under 1.8:1 contrast on the screen colour.
-_DARK = 1.8 * (_luminance(*SCREEN) + 0.05) - 0.05
+def _contrast(ratio: float) -> float:
+    """The luminance that has this contrast on the screen colour."""
+    return ratio * (_luminance(*SCREEN) + 0.05) - 0.05
+
+
+# What counts as too dark. Greys and thin marks fade first on a small panel; a
+# large coloured mark stays readable with less.
+_DARK = _contrast(2.4)
+_DARK_FAINT = _contrast(3.0)
+_THIN = 0.3                     # share of its square a mark covers
+
+
+def _too_dark(r: int, g: int, b: int, thin: bool = False) -> bool:
+    faint = thin or max(r, g, b) - min(r, g, b) < 40
+    return _luminance(r, g, b) < (_DARK_FAINT if faint else _DARK)
 
 
 def classify(img: Image.Image) -> str:
@@ -233,17 +246,18 @@ def classify(img: Image.Image) -> str:
     padded.paste(small, (2, 2))
     mask = padded.getchannel("A").point(lambda a: 255 if a >= 128 else 0)
     inner = mask.filter(ImageFilter.MinFilter(5))
+    thin = mask.histogram()[255] < _THIN * max(small.size) ** 2
     visible = edge = dark = edge_dark = edge_white = 0
     for (r, g, b, _), m, i in zip(padded.getdata(), mask.getdata(), inner.getdata()):
         if not m:
             continue
-        lum = _luminance(r, g, b)
+        faded = _too_dark(r, g, b, thin)
         visible += 1
-        dark += lum < _DARK
+        dark += faded
         if not i:
             edge += 1
-            edge_dark += lum < _DARK
-            edge_white += lum > 0.75
+            edge_dark += faded
+            edge_white += _luminance(r, g, b) > 0.75
     if not edge:
         return "plain"
     share = edge_dark / edge
@@ -297,7 +311,9 @@ def render(img: Image.Image, size: int, content_ratio: float) -> Image.Image:
             tile.putalpha(ImageChops.multiply(tile.getchannel("A"), mask))
         else:
             tile = Image.new("RGBA", (content, content), (255, 255, 255, 255))
-            mark = _fitted(img, max(1, round(content * (1 - 2 * WHITE_TILE_MARGIN))))
+            # A wide mark stays clear of the round corners: give it more room.
+            margin = WHITE_TILE_MARGIN / (2 if img.width > 2 * img.height else 1)
+            mark = _fitted(img, max(1, round(content * (1 - 2 * margin))))
             tile.alpha_composite(mark, ((content - mark.width) // 2, (content - mark.height) // 2))
             tile.putalpha(mask)
         canvas.paste(tile, (offset, offset))
@@ -317,7 +333,7 @@ def render(img: Image.Image, size: int, content_ratio: float) -> Image.Image:
         ImageDraw.floodfill(ground, (0, 0), 128)
         outside = ground.crop((1, 1, size + 1, size + 1)).point(lambda v: 255 if v == 128 else 0)
         dark = Image.new("L", mark.size)
-        dark.putdata([a if _luminance(r, g, b) < _DARK else 0 for r, g, b, a in mark.getdata()])
+        dark.putdata([a if _too_dark(r, g, b) else 0 for r, g, b, a in mark.getdata()])
         shade = Image.new("L", (size, size), 0)
         shade.paste(dark, at)
         grown = shade.filter(ImageFilter.MaxFilter(2 * rim + 1))

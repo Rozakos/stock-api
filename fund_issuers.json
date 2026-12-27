@@ -1,10 +1,10 @@
 {
   "issuers": [
-    ["iShares", "BLK", "anywhere"],
-    ["BlackRock", "BLK"],
+    ["iShares", "blackrock.com", "anywhere"],
+    ["BlackRock", "blackrock.com"],
     ["Invesco", "IVZ"],
-    ["State Street", "STT"],
-    ["SPDR", "STT", "anywhere"],
+    ["State Street", "ssga.com"],
+    ["SPDR", "ssga.com", "anywhere"],
     ["Schwab", "SCHW"],
     ["JPMorgan", "JPM"],
     ["J.P. Morgan", "JPM"],

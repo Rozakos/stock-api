@@ -54,6 +54,7 @@ HISTORY_TICK_SECONDS = int(os.getenv("HISTORY_TICK_SECONDS", "60"))
 HISTORY_RETENTION_DAYS = int(os.getenv("HISTORY_RETENTION_DAYS", "30"))
 HISTORY_MAX_HOT = int(os.getenv("HISTORY_MAX_HOT", "8"))
 MARKET_TZ = ZoneInfo("America/New_York")
+RANGE_CACHE_MAX = 300           # chart answers kept, a few hundred points each
 DB_RETRY_SECONDS = 30
 DB_WAIT_SECONDS = 5             # longest a request waits for a connection
 
@@ -136,6 +137,7 @@ _pool: ConnectionPool | None = None
 # { ("AMD","1d",False): (fetched_at, payload) } — prepost flag keeps the
 # extended-hours 1d payload from colliding with the regular-session one.
 _range_cache: dict[tuple[str, str, bool], tuple[datetime, dict]] = {}
+_range_lock = threading.Lock()
 
 # { "AMD": last_requested_at } — the quote poller's working set.
 _active: dict[str, datetime] = {}
@@ -300,6 +302,17 @@ def _init_db(pool: ConnectionPool) -> None:
         )
 
 
+def _yahoo_symbol(symbol: str) -> str:
+    """Listing form to Yahoo form: BRK.B -> BRK-B, BAC$K -> BAC-PK."""
+    if symbol in EXTRA_SYMBOLS:  # already in Yahoo's form, e.g. OPAP.AT
+        return symbol
+    if "$" in symbol:
+        return symbol.replace("$", "-P")
+    if symbol.endswith((".U", ".W")):
+        return symbol[:-2] + ("-UN" if symbol.endswith(".U") else "-WT")
+    return symbol.replace(".", "-")
+
+
 def _load_hot_from_db() -> "OrderedDict[str, None]":
     if _pool is None:
         return OrderedDict()
@@ -321,7 +334,7 @@ def _load_hot_from_db() -> "OrderedDict[str, None]":
 
 
 def _fetch_minute_bars(symbol: str) -> list[tuple[datetime, float]]:
-    hist = yf.Ticker(symbol).history(period="1d", interval="1m")
+    hist = yf.Ticker(_yahoo_symbol(symbol)).history(period="1d", interval="1m")
     if hist.empty:
         return []
     out: list[tuple[datetime, float]] = []
@@ -721,7 +734,7 @@ def _fetch(symbol: str) -> dict:
         if quote is None:
             raise ValueError(f"no data returned for {symbol}")
         return quote
-    hist = yf.Ticker(symbol).history(period="5d", interval="1d")
+    hist = yf.Ticker(_yahoo_symbol(symbol)).history(period="5d", interval="1d")
     if hist.empty:
         raise ValueError(f"no data returned for {symbol}")
     quote = _build_quote(symbol, list(hist["Close"]))
@@ -739,8 +752,9 @@ def _fetch_batch(symbols: list[str]) -> dict[str, dict]:
     crypto = [s for s in symbols if _is_crypto(s)]
     out: dict[str, dict] = {}
     if equity:
+        yahoo = {s: _yahoo_symbol(s) for s in equity}
         df = yf.download(
-            equity,
+            list(yahoo.values()),
             period="5d",
             interval="1d",
             group_by="ticker",
@@ -751,7 +765,7 @@ def _fetch_batch(symbols: list[str]) -> dict[str, dict]:
         eq: dict[str, dict] = {}
         for sym in equity:
             try:
-                closes = list(df[sym]["Close"])
+                closes = list(df[yahoo[sym]]["Close"])
             except Exception:
                 continue
             try:
@@ -779,9 +793,10 @@ def _extended_prices(symbols: list[str]) -> dict[str, float]:
     the whole batch; best-effort (missing symbols simply absent)."""
     if not symbols:
         return {}
+    yahoo = {s: _yahoo_symbol(s) for s in symbols}
     try:
         df = yf.download(
-            symbols,
+            list(yahoo.values()),
             period="1d",
             interval="5m",
             prepost=True,
@@ -795,7 +810,7 @@ def _extended_prices(symbols: list[str]) -> dict[str, float]:
     out: dict[str, float] = {}
     for sym in symbols:
         try:
-            closes = df[sym]["Close"].dropna()
+            closes = df[yahoo[sym]]["Close"].dropna()
             if len(closes):
                 out[sym] = round(float(closes.iloc[-1]), 4)
         except Exception:
@@ -1079,15 +1094,6 @@ def _domain_from_website(website: str) -> str | None:
         host = host[4:]
     host = host.split("/")[0]
     return host or None
-
-
-def _yahoo_symbol(symbol: str) -> str:
-    """Listing form to Yahoo form: BRK.B -> BRK-B, BAC$K -> BAC-PK."""
-    if "$" in symbol:
-        return symbol.replace("$", "-P")
-    if symbol.endswith((".U", ".W")):
-        return symbol[:-2] + ("-UN" if symbol.endswith(".U") else "-WT")
-    return symbol.replace(".", "-")
 
 
 def _ticker_domain(symbol: str) -> str | None:
@@ -1485,6 +1491,8 @@ def _rate_limit_create(ip: str):
 
 def _rate_limit_create_unlocked(ip: str):
     now = time.time()
+    for old in [k for k, h in _token_create_hits.items() if now - h[-1] >= 3600]:
+        del _token_create_hits[old]
     hits = [t for t in _token_create_hits.get(ip, []) if now - t < 3600]
     if len(hits) >= TOKEN_CREATE_PER_IP_HOURLY:
         raise HTTPException(
@@ -1718,7 +1726,7 @@ def _fetch_range(symbol: str, range_key: str, prepost: bool = False) -> dict:
     period, interval = RANGE_MAP[range_key]
     # prepost is meaningful only for the intraday 1d chart; ignore it elsewhere.
     include_prepost = prepost and range_key == "1d"
-    ticker = yf.Ticker(symbol)
+    ticker = yf.Ticker(_yahoo_symbol(symbol))
     hist = ticker.history(period=period, interval=interval, prepost=include_prepost)
     points: list[dict] = []
     if not hist.empty:
@@ -1839,7 +1847,11 @@ def get_history(
             data = _fetch_range(symbol, range_, prepost=use_prepost)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
-        _range_cache[key] = (now, data)
+        with _range_lock:
+            _range_cache.pop(key, None)
+            _range_cache[key] = (now, data)
+            while len(_range_cache) > RANGE_CACHE_MAX:
+                del _range_cache[next(iter(_range_cache))]  # the oldest answer
         return _apply_limit(data, limit)
 
     # Legacy ?days=N path — minute bars from the Postgres archive.

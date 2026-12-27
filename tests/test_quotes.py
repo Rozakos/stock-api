@@ -76,6 +76,19 @@ def test_fetch_batch_parses_and_skips_missing(monkeypatch):
     assert out["AAPL"]["prev"] == 11.0
 
 
+def test_class_shares_are_asked_in_yahoo_form_and_answered_in_ours(monkeypatch):
+    asked = []
+    df = pd.DataFrame({("BRK-B", "Close"): [10.0, 11.0], ("AMD", "Close"): [1.0, 2.0]})
+    df.columns = pd.MultiIndex.from_tuples(df.columns)
+    monkeypatch.setattr(main.yf, "download", lambda names, **k: asked.append(names) or df)
+    monkeypatch.setattr(main, "_market_state", lambda *a: "CLOSED")
+
+    out = main._fetch_batch(["BRK.B", "AMD"])
+    assert asked == [["BRK-B", "AMD"]] * 2                      # prices, extended hours
+    assert out["BRK.B"]["symbol"] == "BRK.B" and out["BRK.B"]["last"] == 11.0
+    assert out["BRK.B"]["post_market"] == 11.0
+
+
 def test_fetch_batch_empty_is_noop(monkeypatch):
     def _boom(*a, **k):
         raise AssertionError("yf.download should not be called for empty input")

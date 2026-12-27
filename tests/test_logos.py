@@ -302,6 +302,7 @@ NAMES = {
     "IVV": ("iShares Core S&P 500 ETF", True),
     "SPY": ("State Street SPDR S&P 500 ETF Trust", True),
     "XLK": ("The Technology Select Sector SPDR Fund", True),
+    "QQQ": ("Invesco QQQ Trust, Series 1", True),
     "VOO": ("Vanguard S&P 500 ETF", True),
     "FB": ("ProShares S&P 500 Dynamic Buffer ETF", True),
     "ZZET": ("Unknown Brand Income ETF", True),
@@ -325,9 +326,10 @@ NAMES = {
     ("FNF", ("lookup", "FNF", "")),
     ("FELE", ("lookup", "FELE", "")),
     # funds
-    ("IVV", ("collection", "BLK", "fund")),
-    ("SPY", ("collection", "STT", "fund")),
-    ("XLK", ("collection", "STT", "fund")),
+    ("IVV", ("domain", "blackrock.com", "fund")),
+    ("SPY", ("domain", "ssga.com", "fund")),
+    ("XLK", ("domain", "ssga.com", "fund")),
+    ("QQQ", ("collection", "IVZ", "fund")),
     ("VOO", ("domain", "vanguard.com", "fund")),
     ("FB", ("domain", "proshares.com", "fund")),   # not the old Facebook icon
     ("ZZET", ("lookup", "ZZET", "")),
@@ -335,7 +337,7 @@ NAMES = {
 ])
 def test_matching(symbol, expected):
     collect(**{n: disc((0, 128, 255, 255)) for n in
-               "BRKA BRKB BAC GOOG ABCD FBNC AACU ARMA PREF BLK STT FB ZZET USO".split()})
+               "BRKA BRKB BAC GOOG ABCD FBNC AACU ARMA PREF IVZ FB ZZET USO".split()})
     listed(**NAMES)
     assert main._catalog().choose(symbol) == expected
 
@@ -353,7 +355,9 @@ def test_real_issuer_file_is_well_formed():
     assert len({row[0].lower() for row in issuers}) == len(issuers)
 
 
-def test_yahoo_form_of_listing_symbols():
+def test_yahoo_form_of_listing_symbols(monkeypatch):
+    monkeypatch.setattr(main, "EXTRA_SYMBOLS", {"OPAP.AT"})     # typed in Yahoo's form
+    assert main._yahoo_symbol("OPAP.AT") == "OPAP.AT"
     assert [main._yahoo_symbol(s) for s in ("BRK.B", "BAC$K", "AAC.U", "AAC.W", "AMD")] == [
         "BRK-B", "BAC-PK", "AAC-UN", "AAC-WT", "AMD"]
 
@@ -398,6 +402,18 @@ def test_partly_black_mark_is_readable():
     d.rectangle([60, 20, 190, 160], fill=(0, 0, 0, 255))
     d.rectangle([20, 190, 230, 220], fill=(255, 153, 0, 255))
     assert icons.classify(icons.autocrop_alpha(img)) == "white"
+
+
+def test_greys_and_thin_marks_need_more_contrast_than_a_large_coloured_mark():
+    def look(img):
+        return icons.classify(icons.autocrop_alpha(img))
+
+    blue = (0, 100, 180, 255)           # 2.5:1 on the screen colour
+    assert look(disc(blue)) == "plain"
+    assert look(disc((100, 100, 100, 255))) == "white"
+    thin = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    ImageDraw.Draw(thin).line([10, 190, 190, 10], fill=blue, width=16)
+    assert look(thin) == "white"
 
 
 def test_dark_and_white_parts_get_a_light_rim_not_a_tile():

@@ -275,7 +275,8 @@ require the bearer token.
    `"collection:TICKER"` or `"site:domain"`.
 2. The icon collection on the server (`data/icons`): the ticker itself; the
    same company's other ticker (share classes, preferreds, warrants, units,
-   notes); for funds, the fund company (`fund_issuers.json`).
+   notes); for funds, the fund company (`fund_issuers.json`), which can also
+   name a website whose icon is used instead.
 3. Crypto (`-USD`): the CoinGecko coin image.
 4. The icon the company publishes on its own website (domain from yfinance):
    apple-touch-icon or web manifest icon, else the largest favicon, else the
@@ -288,8 +289,9 @@ that ticker is in `etf_exact`: fund tickers are often reused and the file
 still shows the previous company. Wrong or ugly icon? Add an override.
 
 **On a dark screen:** transparent marks are trimmed and centred; pictures with
-their own background fill the square with rounded corners; mostly near-black
-marks sit on a white tile; marks with both black and white parts get a thin
+their own background fill the square with rounded corners; marks too dark for
+the screen sit on a white tile (greys and thin lines sooner than large coloured
+marks); marks with both black and white parts get a thin
 light rim around the black parts.
 
 **Filling.** A background loop looks up the remaining tickers, one every
@@ -315,7 +317,8 @@ To look up a few icons right now:
 The repository states no licence for the project as a whole, and its
 `ticker_icons/LICENSE` file names CC BY-NC-SA 4.0 (Trade Hub Development).
 For that reason no icon from it is in this repository; the script downloads it
-onto the server. Company logos belong to their owners.
+onto the server. Non-commercial: run your own tickers with it, but choose other
+icons for anything you sell. Company logos belong to their owners.
 
 **`?test=1` diagnostic mode** — skips the icons and returns a synthetic
 picture (red background, green diagonal, blue centre dot,

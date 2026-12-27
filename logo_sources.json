@@ -3,5 +3,7 @@
   "BNY": "collection:BK",
   "HIG": "site:thehartford.com",
   "MS": "site:morganstanley.com",
-  "CPA": "site:copaair.com"
+  "CPA": "site:copaair.com",
+  "BLK": "site:blackrock.com",
+  "STT": "site:ssga.com"
 }
