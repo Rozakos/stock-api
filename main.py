@@ -3,26 +3,34 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, urlparse
+from urllib.request import url2pathname
 from zoneinfo import ZoneInfo
 
 import yfinance as yf
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 from pydantic import BaseModel
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 from psycopg_pool import ConnectionPool
+from yfinance.exceptions import YFRateLimitError
+
+import icons
 
 load_dotenv()
 
@@ -65,23 +73,19 @@ LOGO_CACHE_DIR = Path(
 LOGO_OVERRIDES_FILE = Path(
     os.getenv("LOGO_OVERRIDES_FILE", str(Path(__file__).parent / "logo_sources.json"))
 )
+ICON_DIR = Path(os.getenv("ICON_DIR", str(Path(__file__).parent / "data" / "icons")))
+ISSUERS_FILE = Path(__file__).parent / "fund_issuers.json"
+ICON_FILL_SECONDS = float(os.getenv("ICON_FILL_SECONDS", "30"))  # 0 = off
+ICON_BACKOFF_MIN = 15 * 60
+ICON_BACKOFF_MAX = 6 * 3600
+ICON_WANTED_MAX = 2000
+LETTER_RETRY = 30 * 24 * 3600   # a letter icon looks for a real one again
 LOGO_SIZE = 64                  # default served size (route contract)
-LOGO_MASTER_SIZE = 256          # high-res master kept on disk (best source pixels)
-LOGO_CONTENT_RATIO = 0.94       # fraction of the square the logo content fills
-LOGO_MIN_NATIVE = int(os.getenv("LOGO_MIN_NATIVE", "32"))  # below this -> monogram
-LOGO_MISS_TTL = 24 * 3600
-LOGO_USER_AGENT = "stock-api-logo/1.0 (+https://rozakos.eu)"
-LOGO_FONT_CANDIDATES = (
-    "DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-)
-
-# Brandfetch Logo Link: a domain-keyed CDN of clean high-res brand marks,
-# used as a high-quality source ahead of the favicon fallbacks. Inactive
-# unless BRANDFETCH_CLIENT_ID is set. We request the transparent 'symbol'
-# asset; for brands without one Brandfetch returns a fixed "B" placeholder,
-# whose sha256 we reject so it never leaks through.
-BRANDFETCH_CLIENT_ID = os.getenv("BRANDFETCH_CLIENT_ID", "")
+LOGO_CONTENT_RATIO = 0.94       # fraction of the PNG square the icon fills
+LOGO_RENDER_CACHE = 2000
+LOGO_USER_AGENT = icons.USER_AGENT
+icons.MIN_NATIVE = int(os.getenv("LOGO_MIN_NATIVE", "32"))  # smaller sources are ignored
+SYMBOL_PATTERN = re.compile(r"[A-Z0-9^][A-Z0-9.$=^\-]{0,23}")
 
 # Device-key minting is open (no master key needed to create one), so abuse is
 # bounded by two limits instead: a hard cap on how many keys can be live at once,
@@ -89,15 +93,6 @@ BRANDFETCH_CLIENT_ID = os.getenv("BRANDFETCH_CLIENT_ID", "")
 # the master API_SECRET, so nobody can enumerate or kill your devices' keys.
 TOKEN_MAX_ACTIVE = int(os.getenv("TOKEN_MAX_ACTIVE", "10"))
 TOKEN_CREATE_PER_IP_HOURLY = int(os.getenv("TOKEN_CREATE_PER_IP_HOURLY", "3"))
-BRANDFETCH_PLACEHOLDER_SHA256 = (
-    "077ed4d7a4a1d611c41517cd5b42dda8e9cd5f447de690ccc497dd49f83d5de8"
-)
-
-try:
-    _LANCZOS = Image.Resampling.LANCZOS
-except AttributeError:
-    _LANCZOS = Image.LANCZOS
-
 RangeKey = Literal["1d", "1w", "1mo", "6mo", "1y", "5y", "max"]
 
 # range → (yfinance period, yfinance interval)
@@ -134,6 +129,7 @@ _INTRADAY_INTERVALS = {"1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h"}
 # { "AMD": {"ts": datetime, "data": {...}} }
 _cache: dict = {}
 _symbols: set[str] = set()
+_names: dict[str, tuple[str, bool]] = {}   # symbol -> (security name, is ETF)
 _symbols_refreshed_at: datetime | None = None
 _hot: "OrderedDict[str, None]" = OrderedDict()
 _pool: ConnectionPool | None = None
@@ -147,7 +143,6 @@ _quote_poll_at: datetime | None = None
 _quote_poll_ok: bool = False
 
 _logo_overrides: dict[str, str] = {}
-_logo_locks: dict[str, asyncio.Lock] = {}
 
 
 def _mark_hot(symbol: str) -> None:
@@ -159,8 +154,9 @@ def _mark_hot(symbol: str) -> None:
             _hot.popitem(last=False)
 
 
-def _parse_nasdaq_file(text: str) -> set[str]:
-    out: set[str] = set()
+def _parse_nasdaq_file(text: str) -> dict[str, tuple[str, bool]]:
+    """{symbol: (security name, is ETF)} from one Nasdaq directory file."""
+    out: dict[str, tuple[str, bool]] = {}
     lines = text.splitlines()
     if not lines:
         return out
@@ -171,6 +167,8 @@ def _parse_nasdaq_file(text: str) -> set[str]:
             sym_idx = header.index(candidate)
             break
     test_idx = header.index("Test Issue") if "Test Issue" in header else None
+    name_idx = header.index("Security Name") if "Security Name" in header else None
+    etf_idx = header.index("ETF") if "ETF" in header else None
     for line in lines[1:]:
         if line.startswith("File Creation Time"):
             continue
@@ -182,12 +180,14 @@ def _parse_nasdaq_file(text: str) -> set[str]:
             continue
         if test_idx is not None and len(parts) > test_idx and parts[test_idx] == "Y":
             continue
-        out.add(sym)
+        name = parts[name_idx].strip() if name_idx is not None and len(parts) > name_idx else ""
+        etf = etf_idx is not None and len(parts) > etf_idx and parts[etf_idx] == "Y"
+        out[sym] = (name, etf)
     return out
 
 
-def _fetch_symbol_universe() -> set[str]:
-    new: set[str] = set()
+def _fetch_symbol_universe() -> dict[str, tuple[str, bool]]:
+    new: dict[str, tuple[str, bool]] = {}
     for url in SYMBOL_SOURCES:
         req = urllib.request.Request(url, headers={"User-Agent": "stock-api/1.0"})
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -195,28 +195,36 @@ def _fetch_symbol_universe() -> set[str]:
     return new
 
 
-def _load_cached_symbols() -> set[str]:
-    if not SYMBOL_CACHE_FILE.exists():
-        return set()
+def _load_cached_symbols() -> dict[str, tuple[str, bool]]:
+    """{symbol: (name, is ETF)}. The older cache file was a plain list."""
     try:
-        return set(json.loads(SYMBOL_CACHE_FILE.read_text()))
+        raw = json.loads(SYMBOL_CACHE_FILE.read_text())
+        if isinstance(raw, list):
+            return {s: ("", False) for s in raw}
+        return {s: (str(v[0]), bool(v[1])) for s, v in raw.items()}
     except Exception:
-        return set()
+        return {}
 
 
-def _save_cached_symbols(syms: set[str]) -> None:
-    SYMBOL_CACHE_FILE.write_text(json.dumps(sorted(syms)))
+def _save_cached_symbols(syms: dict[str, tuple[str, bool]]) -> None:
+    # An object keyed by symbol: an older release reading it still gets the
+    # symbol set.
+    SYMBOL_CACHE_FILE.write_text(json.dumps(
+        {s: [name, int(etf)] for s, (name, etf) in sorted(syms.items())}
+    ))
 
 
 async def _refresh_loop() -> None:
-    global _symbols, _symbols_refreshed_at
+    global _symbols, _names, _symbols_refreshed_at
     while True:
         try:
             new = await asyncio.to_thread(_fetch_symbol_universe)
             if new:
-                _symbols = new
+                _names = new
+                _symbols = set(new)
                 _symbols_refreshed_at = datetime.utcnow()
                 await asyncio.to_thread(_save_cached_symbols, new)
+                await asyncio.to_thread(_catalog)  # not on a request's time
         except Exception:
             pass
         await asyncio.sleep(SYMBOL_REFRESH_INTERVAL)
@@ -399,8 +407,9 @@ async def _db_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _symbols
-    _symbols = _load_cached_symbols()
+    global _symbols, _names
+    _names = _load_cached_symbols()
+    _symbols = set(_names)
 
     if DATABASE_URL:
         await asyncio.to_thread(_connect_db)
@@ -408,6 +417,7 @@ async def lifespan(app: FastAPI):
     symbols_task = asyncio.create_task(_refresh_loop())
     history_task = asyncio.create_task(_history_loop())
     quotes_task = asyncio.create_task(_quote_poll_loop())
+    icon_task = asyncio.create_task(_icon_loop())
     db_task = asyncio.create_task(_db_loop()) if DATABASE_URL else None
     try:
         yield
@@ -415,6 +425,7 @@ async def lifespan(app: FastAPI):
         symbols_task.cancel()
         history_task.cancel()
         quotes_task.cancel()
+        icon_task.cancel()
         if db_task is not None:
             db_task.cancel()
         if _pool is not None:
@@ -431,7 +442,9 @@ app = FastAPI(
 
 @app.middleware("http")
 async def access_log(request, call_next):
+    global _inflight
     start = time.perf_counter()
+    _inflight += 1
     try:
         response = await call_next(request)
         status = response.status_code
@@ -445,6 +458,8 @@ async def access_log(request, call_next):
             flush=True,
         )
         raise
+    finally:
+        _inflight -= 1
     ms = int((time.perf_counter() - start) * 1000)
     ip = request.headers.get("cf-connecting-ip") or (
         request.client.host if request.client else "-"
@@ -662,14 +677,6 @@ def _fetch_crypto_range(symbol: str, range_key: str) -> dict:
     }
 
 
-def _coingecko_logo_image(symbol: str):
-    base = _crypto_base(symbol)
-    c = _coingecko_markets([base]).get(base)
-    if not c or not c.get("image"):
-        return None
-    return _fetch_image(c["image"])
-
-
 def _is_allowed(symbol: str) -> bool:
     if _is_crypto(symbol):
         return True  # validated downstream by CoinGecko (unknown -> no data)
@@ -859,11 +866,15 @@ def _poll_quotes_sync() -> None:
 
 
 async def _quote_poll_loop() -> None:
+    global _polling
     while True:
+        _polling = True
         try:
             await asyncio.to_thread(_poll_quotes_sync)
         except Exception:
             pass
+        finally:
+            _polling = False
         delay = QUOTE_POLL_SECONDS if _is_extended_open() else QUOTE_POLL_CLOSED_SECONDS
         await asyncio.sleep(delay)
 
@@ -879,6 +890,8 @@ def _get_cached(symbol: str) -> dict | None:
 
 
 def _load_logo_overrides() -> dict[str, str]:
+    """logo_sources.json: TICKER -> "collection:OTHER", "site:domain", a URL or
+    a repo-relative file."""
     if not LOGO_OVERRIDES_FILE.exists():
         return {}
     try:
@@ -890,56 +903,172 @@ def _load_logo_overrides() -> dict[str, str]:
     for k, v in raw.items():
         if not (isinstance(k, str) and isinstance(v, str) and v):
             continue
-        # A scheme-less value is a repo-relative path to a curated logo asset
-        # committed alongside the code; resolve it to a file:// URL so the
-        # normal override fetch path can read it. Values with a scheme
-        # (http(s)://, file://) are used verbatim.
-        url = v if "://" in v else (base / v).resolve().as_uri()
-        out[k.upper()] = url
+        # A plain path is a curated asset committed alongside the code.
+        if not ("://" in v or v.startswith(("collection:", "site:"))):
+            v = (base / v).resolve().as_uri()
+        out[k.upper()] = v
     return out
 
 
 _logo_overrides = _load_logo_overrides()
+_issuers, _etf_exact = icons.load_issuers(ISSUERS_FILE)
 
 
-def _logo_lock(symbol: str) -> asyncio.Lock:
-    lock = _logo_locks.get(symbol)
-    if lock is None:
-        lock = _logo_locks[symbol] = asyncio.Lock()
-    return lock
+# --- Which picture a ticker has right now ----------------------------------
+# Order: override, the collection (own ticker, same company, fund company),
+# CoinGecko for crypto, the company's website, a letter icon. Deciding it is
+# names and a few stat() calls: no network and no image work.
+
+@dataclass(frozen=True)
+class Picture:
+    path: Path | None = None        # None: draw the letter icon
+    job: tuple | None = None        # (service, file stem, argument) to look up
+    pending: bool = False           # never looked up yet
 
 
-def _logo_paths(symbol: str) -> tuple[Path, Path]:
-    LOGO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    return LOGO_CACHE_DIR / f"{symbol}.png", LOGO_CACHE_DIR / f"{symbol}.miss.json"
+_catalog_state: tuple | None = None
+_catalog_lock = threading.Lock()
 
 
-def _logo_size_path(symbol: str, size: int) -> Path:
-    """Per-(symbol, size) rendered variant, derived from the master in one
-    clean downscale and cached on disk."""
-    LOGO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    return LOGO_CACHE_DIR / f"{symbol}.{size}.png"
-
-
-def _clear_logo_variants(symbol: str) -> None:
-    """Drop cached per-size variants so they get re-derived from a freshly
-    (re)built master."""
-    for variant in LOGO_CACHE_DIR.glob(f"{symbol}.*.png"):
-        try:
-            variant.unlink()
-        except OSError:
-            pass
-
-
-def _logo_miss_fresh(miss: Path) -> bool:
-    if not miss.exists():
-        return False
+def _catalog() -> icons.Catalog:
+    """Rebuilt when the ticker names change or the collection is swapped."""
+    global _catalog_state
     try:
-        data = json.loads(miss.read_text())
-        return datetime.utcnow().timestamp() - float(data.get("ts", 0)) < LOGO_MISS_TTL
-    except Exception:
-        return False
+        st = os.stat(ICON_DIR)
+        stamp = (str(ICON_DIR), st.st_ino, st.st_mtime_ns)
+    except OSError:
+        stamp = (str(ICON_DIR), 0, 0)
+    state = _catalog_state
+    if state is None or state[0] is not _names or state[1] != stamp:
+        with _catalog_lock:
+            names = _names
+            state = _catalog_state
+            if state is None or state[0] is not names or state[1] != stamp:
+                try:
+                    files = {f[:-4] for f in os.listdir(ICON_DIR) if f.endswith(".png")}
+                except OSError:
+                    files = set()
+                built = icons.Catalog(files, names, _issuers, _etf_exact)
+                state = _catalog_state = (names, stamp, built)
+    return state[2]
 
+
+def _logo_files(stem: str) -> tuple[Path, Path]:
+    return LOGO_CACHE_DIR / f"{stem}.web.png", LOGO_CACHE_DIR / f"{stem}.miss.json"
+
+
+def _read_miss(miss: Path) -> dict | None:
+    try:
+        return json.loads(miss.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _looked_up(service: str, stem: str, arg: str) -> Picture:
+    """A picture that has to be fetched: on disk, known to be missing, or not
+    looked up yet."""
+    img, miss = _logo_files(stem)
+    if img.exists():
+        return Picture(img)
+    job = (service, stem, arg)
+    noted = _read_miss(miss)
+    if noted is None:
+        return Picture(job=job, pending=True)
+    due = time.time() >= noted.get("retry_at", 0)
+    return Picture(job=job if due else None)
+
+
+def _picture(symbol: str) -> Picture:
+    spec = _logo_overrides.get(symbol)
+    if spec:
+        kind, _, value = spec.partition(":")
+        if kind == "collection":
+            path = ICON_DIR / f"{value}.png"
+            if path.exists():
+                return Picture(path)
+        elif kind == "site":
+            return _looked_up("web", f"_site_{value}", value)
+        elif kind == "file":
+            path = Path(url2pathname(urlparse(spec).path))
+            if path.exists():
+                return Picture(path)
+        else:
+            found = _looked_up("url", f"{symbol}.override", spec)
+            if found.path or found.job:
+                return found
+    if _is_crypto(symbol):
+        return _looked_up("coingecko", symbol, symbol)
+    where, ref, _why = _catalog().choose(symbol)
+    if where == "collection":
+        return Picture(ICON_DIR / f"{ref}.png")
+    if where == "domain":
+        return _looked_up("web", f"_site_{ref}", ref)
+    return _looked_up("yahoo", ref, ref)
+
+
+# --- Versions and rendering -------------------------------------------------
+
+_versions: dict[Path, tuple[tuple, str]] = {}
+_rendered: "OrderedDict[tuple[str, int, str], bytes]" = OrderedDict()
+_rendered_lock = threading.Lock()
+
+
+def _file_version(path: Path) -> str:
+    """The version comes from the bytes; the file's stat only says whether the
+    bytes have to be read again."""
+    st = path.stat()
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+    known = _versions.get(path)
+    if known is None or known[0] != stamp:
+        known = _versions[path] = (stamp, icons.version_of(path.read_bytes()))
+    return known[1]
+
+
+def _letter_version(symbol: str) -> str:
+    return icons.version_of(repr(("letter", *icons.letter_spec(symbol))).encode())
+
+
+def _logo_version(symbol: str) -> str | None:
+    """The "logo" field of /stocks. None while the first lookup is still to
+    come; asking puts it at the front of the queue."""
+    picture = _picture(symbol)
+    if picture.job:
+        _want(picture.job)
+    if picture.pending:
+        return None
+    return _file_version(picture.path) if picture.path else _letter_version(symbol)
+
+
+def _render_logo(symbol: str, size: int, fmt: str) -> tuple[str, bytes, Picture]:
+    picture = _picture(symbol)
+    raw = None
+    if picture.path:
+        try:
+            raw = picture.path.read_bytes()
+        except OSError:  # the collection was swapped just now
+            picture = Picture()
+    version = icons.version_of(raw) if raw is not None else _letter_version(symbol)
+    key = (version, size, fmt)
+    with _rendered_lock:
+        data = _rendered.get(key)
+        if data is not None:
+            _rendered.move_to_end(key)
+            return version, data, picture
+    img = icons.decode_image(raw) if raw is not None else None
+    if img is None:
+        img = icons.letter_image(symbol)
+    if fmt == "rgb565a8":
+        data = icons.to_rgb565a8(icons.render(img, size, 1.0))
+    else:
+        data = icons.to_png(icons.render(img, size, LOGO_CONTENT_RATIO))
+    with _rendered_lock:
+        _rendered[key] = data
+        while len(_rendered) > LOGO_RENDER_CACHE:
+            _rendered.popitem(last=False)
+    return version, data, picture
+
+
+# --- Looking icons up -------------------------------------------------------
 
 def _domain_from_website(website: str) -> str | None:
     if not website:
@@ -952,228 +1081,244 @@ def _domain_from_website(website: str) -> str | None:
     return host or None
 
 
+def _yahoo_symbol(symbol: str) -> str:
+    """Listing form to Yahoo form: BRK.B -> BRK-B, BAC$K -> BAC-PK."""
+    if "$" in symbol:
+        return symbol.replace("$", "-P")
+    if symbol.endswith((".U", ".W")):
+        return symbol[:-2] + ("-UN" if symbol.endswith(".U") else "-WT")
+    return symbol.replace(".", "-")
+
+
 def _ticker_domain(symbol: str) -> str | None:
+    """The company's website domain, or None when Yahoo knows of none."""
     try:
-        info = yf.Ticker(symbol).info
-    except Exception:
-        return None
-    if not isinstance(info, dict):
-        return None
+        info = yf.Ticker(_yahoo_symbol(symbol)).info
+    except YFRateLimitError:
+        raise icons.Refused("yahoo")
+    except Exception as exc:
+        if re.search(r"\b(401|403|429)\b|Too Many Requests|Rate limit", str(exc)):
+            raise icons.Refused("yahoo")
+        raise icons.Transient("yahoo")
+    # yfinance swallows many errors and hands back an empty answer.
+    if not isinstance(info, dict) or not info.get("quoteType"):
+        raise icons.Transient("yahoo")
     return _domain_from_website(info.get("website") or "")
 
 
 def _http_get(url: str, timeout: int = 10) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": LOGO_USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        return resp.read(4_000_000)
 
 
-def _resize_rgba(img: Image.Image, target: tuple[int, int]) -> Image.Image:
-    """Resample RGBA with **premultiplied alpha** so semi-transparent edges
-    don't bleed toward the (black) transparent background — i.e. no dark
-    halos. Pillow's 'RGBa' mode is premultiplied; round-trip through it."""
-    if img.size == target:
-        return img
-    return img.convert("RGBa").resize(target, _LANCZOS).convert("RGBA")
-
-
-def _autocrop_alpha(img: Image.Image) -> Image.Image:
-    """Trim fully/near-transparent margins so the logo content fills the frame
-    consistently regardless of the source's own padding."""
-    alpha = img.getchannel("A")
-    bbox = alpha.point(lambda a: 255 if a > 8 else 0).getbbox()
-    return img.crop(bbox) if bbox else img
-
-
-def _fit_square(img: Image.Image, size: int) -> bytes:
-    """Center the (already RGBA) logo on a transparent size×size canvas,
-    content scaled to LOGO_CONTENT_RATIO via a single premultiplied Lanczos
-    step, encoded as an optimized small RGBA PNG."""
-    img = _autocrop_alpha(img.convert("RGBA"))
-    content = max(1, round(size * LOGO_CONTENT_RATIO))
-    scale = min(content / img.width, content / img.height)
-    target = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
-    img = _resize_rgba(img, target)
-    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    ox = (size - img.width) // 2
-    oy = (size - img.height) // 2
-    canvas.paste(img, (ox, oy))  # no mask: copy RGBA verbatim, no compositing
-    buf = BytesIO()
-    canvas.save(buf, format="PNG", optimize=True)
-    return buf.getvalue()
-
-
-def _decode_image(raw: bytes) -> Image.Image | None:
-    """Decode bytes to RGBA, selecting the largest frame for multi-size ICOs
-    (favicon .ico files often pack 16/32/48/.../256 in one file)."""
-    if not raw:
-        return None
+def _get_or_classify(fn, *args):
     try:
-        img = Image.open(BytesIO(raw))
-        if getattr(img, "format", None) == "ICO":
-            try:
-                sizes = img.ico.sizes()
-                if sizes:
-                    img.size = max(sizes)
-            except Exception:
-                pass
-        return img.convert("RGBA")
-    except Exception:
+        return fn(*args)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            raise icons.Refused(str(exc.code))
+        raise icons.Transient(str(exc.code))
+    except Exception as exc:
+        raise icons.Transient(type(exc).__name__)
+
+
+def _coingecko_logo_image(symbol: str):
+    base = quote(_crypto_base(symbol))
+    coins = _get_or_classify(
+        _coingecko_get, f"/coins/markets?vs_currency=usd&symbols={base}"
+    )
+    coins = [c for c in coins if isinstance(c, dict) and c.get("image")] if isinstance(coins, list) else []
+    if not coins:
         return None
+    best = min(coins, key=lambda c: c.get("market_cap_rank") or 10**9)
+    return icons.decode_image(_get_or_classify(_http_get, best["image"]))
 
 
-def _fetch_image(url: str) -> Image.Image | None:
-    try:
-        raw = _http_get(url)
-    except Exception:
-        return None
-    return _decode_image(raw)
-
-
-def _domain_logo_sources(domain: str) -> list[str]:
-    """Public sources that take a bare domain and return an image. DuckDuckGo's
-    ip3 endpoint serves the site's real icon (often up to 256px); Google's s2
-    endpoint at sz=256 is the universal fallback. We request the largest each
-    can give and then pick whichever decodes biggest."""
-    return [
-        f"https://icons.duckduckgo.com/ip3/{domain}.ico",
-        f"https://www.google.com/s2/favicons?domain={domain}&sz=256",
-    ]
-
-
-def _brandfetch_symbol(domain: str) -> Image.Image | None:
-    """Brandfetch Logo Link 'symbol': a transparent, high-res brand mark keyed
-    by domain. Returns None when Brandfetch has no real symbol (it serves a
-    fixed "B" placeholder, matched by sha256) or when the asset is fully
-    opaque (a baked background — we keep the clean-alpha contract)."""
-    if not BRANDFETCH_CLIENT_ID:
-        return None
-    url = (f"https://cdn.brandfetch.io/{domain}/w/512/h/512/symbol"
-           f"?c={BRANDFETCH_CLIENT_ID}")
-    try:
-        raw = _http_get(url)
-    except Exception:
-        return None
-    if not raw or hashlib.sha256(raw).hexdigest() == BRANDFETCH_PLACEHOLDER_SHA256:
-        return None
-    img = _decode_image(raw)
-    if img is None or img.getchannel("A").getextrema()[0] > 250:
+def _lookup_image(service: str, arg: str):
+    if service == "coingecko":
+        img = _coingecko_logo_image(arg)
+    elif service == "url":
+        img = icons.decode_image(_get_or_classify(_http_get, arg))
+    else:
+        domain = arg if service == "web" else _ticker_domain(arg)
+        return icons.fetch_site_icon(domain) if domain else None
+    if img is not None and max(img.size) < icons.MIN_NATIVE:
         return None
     return img
 
 
-def _best_source_image(symbol: str) -> Image.Image | None:
-    """Resolve the best logo we can find, in priority order: manual override,
-    then (for crypto) CoinGecko's coin image, then Brandfetch's transparent
-    symbol, then the largest favicon. Returns None if nothing resolves (caller
-    then renders a monogram)."""
-    # A manual override is an explicit choice — trust it and skip everything
-    # else, including the slow yfinance .info round-trip.
-    override = _logo_overrides.get(symbol)
-    if override:
-        img = _fetch_image(override)
-        if img is not None:
-            return img
-    # Crypto: Yahoo has no icons; CoinGecko provides a transparent 250px mark.
-    # No favicon domain to fall back to, so it's CoinGecko or a monogram.
-    if _is_crypto(symbol):
-        return _coingecko_logo_image(symbol)
-    domain = _ticker_domain(symbol)
-    if not domain:
-        return None
-    # Brandfetch (clean, high-res) is preferred over the favicon fallbacks.
-    bf = _brandfetch_symbol(domain)
-    if bf is not None:
-        return bf
-    candidates = [
-        img
-        for url in _domain_logo_sources(domain)
-        if (img := _fetch_image(url)) is not None
-    ]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda im: max(im.size))
+def _write_file(path: Path, data: bytes) -> None:
+    """Whole or not at all: readers never see half a picture."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
 
 
-def _load_font(px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    for name in LOGO_FONT_CANDIDATES:
+_stem_locks: dict[str, threading.Lock] = {}
+_backoff: dict[str, tuple[float, float]] = {}    # service -> (until, delay)
+_failures: dict[str, int] = {}                   # service -> unanswered in a row
+_tally = {"looked": 0, "found": 0, "logged_at": time.time()}
+
+
+def _backed_off(service: str, now: float | None = None) -> bool:
+    return (now or time.time()) < _backoff.get(service, (0, 0))[0]
+
+
+def _back_off(service: str) -> None:
+    delay = _backoff.get(service, (0, 0))[1]
+    delay = min(delay * 2, ICON_BACKOFF_MAX) if delay else ICON_BACKOFF_MIN
+    _backoff[service] = (time.time() + delay, delay)
+    print(f"[icons] {service} refuses or is silent; pausing {int(delay // 60)} min", flush=True)
+
+
+def _run_job(job: tuple) -> str:
+    """Look one icon up and keep the result on disk:
+    "found", "none", "transient", "refused" or "done" (nothing left to do)."""
+    service, stem, arg = job
+    img_path, miss_path = _logo_files(stem)
+    with _stem_locks.setdefault(stem, threading.Lock()):
+        noted = _read_miss(miss_path)
+        if img_path.exists() or (noted and time.time() < noted.get("retry_at", 0)):
+            return "done"
+        if _backed_off(service):
+            return "refused"
+        tries = 0
         try:
-            return ImageFont.truetype(name, px)
+            img = _lookup_image(service, arg)
+            outcome = "found" if img is not None else "none"
+        except icons.Refused:
+            _back_off(service)
+            return "refused"
         except Exception:
-            continue
-    return ImageFont.load_default()
-
-
-def _monogram_master(symbol: str) -> bytes:
-    """Clean lettermark fallback rendered at master resolution: a rounded tile
-    in a deterministic per-symbol color with the ticker in white bold. Drawn
-    big and antialiased so the per-size downscale stays smooth, alpha is clean
-    (rounded corners transparent, no matte)."""
-    size = LOGO_MASTER_SIZE
-    text = symbol[:4] if len(symbol) <= 4 else symbol[:3]
-    hue = (hash(symbol) % 360)
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    fill = Image.new("HSV", (1, 1), (int(hue / 360 * 255), 150, 150)).convert("RGB").getpixel((0, 0))
-    draw = ImageDraw.Draw(img)
-    radius = round(size * 0.18)
-    draw.rounded_rectangle([0, 0, size - 1, size - 1], radius=radius, fill=(*fill, 255))
-    font = _load_font(round(size * 0.5))
-    # shrink the font until the text fits within ~80% of the tile
-    while font.size > 8:
-        box = draw.textbbox((0, 0), text, font=font)
-        if (box[2] - box[0]) <= size * 0.8 and (box[3] - box[1]) <= size * 0.8:
-            break
-        font = _load_font(font.size - 4)
-    box = draw.textbbox((0, 0), text, font=font)
-    tx = (size - (box[2] - box[0])) / 2 - box[0]
-    ty = (size - (box[3] - box[1])) / 2 - box[1]
-    draw.text((tx, ty), text, font=font, fill=(255, 255, 255, 255))
-    buf = BytesIO()
-    img.save(buf, format="PNG", optimize=True)
-    return buf.getvalue()
-
-
-def _resolve_master_sync(symbol: str) -> bytes | None:
-    """Build the on-disk master PNG: best available source, downscaled to at
-    most LOGO_MASTER_SIZE (never upscaled), alpha-trimmed and premultiplied.
-    Falls back to a monogram only when a logo resolves but is unusably small;
-    returns None when nothing resolves (preserving the 404/miss path)."""
-    img = _best_source_image(symbol)
-    if img is None:
-        return None
-    img = _autocrop_alpha(img)
-    if max(img.size) < LOGO_MIN_NATIVE:
-        return _monogram_master(symbol)
-    longest = max(img.size)
-    if longest > LOGO_MASTER_SIZE:
-        scale = LOGO_MASTER_SIZE / longest
-        img = _resize_rgba(
-            img, (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
-        )
-    buf = BytesIO()
-    img.save(buf, format="PNG", optimize=True)
-    return buf.getvalue()
-
-
-async def _ensure_logo(symbol: str) -> Path | None:
-    img_path, miss_path = _logo_paths(symbol)
-    if img_path.exists():
-        return img_path
-    if _logo_miss_fresh(miss_path):
-        return None
-    async with _logo_lock(symbol):
-        if img_path.exists():
-            return img_path
-        if _logo_miss_fresh(miss_path):
-            return None
-        png = await asyncio.to_thread(_resolve_master_sync, symbol)
-        if png:
-            img_path.write_bytes(png)
-            _clear_logo_variants(symbol)  # stale per-size renders -> rebuild
+            img, outcome = None, "transient"
+            tries = (noted or {}).get("tries", 0) + 1
+        if outcome == "transient":
+            _failures[service] = _failures.get(service, 0) + 1
+            if _failures[service] >= 5:
+                _failures[service] = 0
+                _back_off(service)
+        else:
+            _failures[service] = 0
+            _backoff.pop(service, None)
+        if img is not None:
+            _write_file(img_path, icons.as_master(img))
             miss_path.unlink(missing_ok=True)
-            return img_path
-        miss_path.write_text(json.dumps({"ts": datetime.utcnow().timestamp()}))
-        return None
+        else:
+            wait = min(6 * 3600 * 4 ** (tries - 1), LETTER_RETRY) if tries else LETTER_RETRY
+            _write_file(miss_path, json.dumps(
+                {"ts": time.time(), "tries": tries, "retry_at": time.time() + wait}
+            ).encode())
+    _tally["looked"] += 1
+    _tally["found"] += outcome == "found"
+    return outcome
+
+
+# --- The background filler --------------------------------------------------
+# One thread of its own, so lookups never take a slot from the quote poller.
+# Icons a device asked for go first; the rest, one every ICON_FILL_SECONDS.
+
+_wanted: "OrderedDict[str, tuple]" = OrderedDict()
+_wanted_lock = threading.Lock()
+_fill_queue: list[tuple] = []
+_fill_state = {"next": 0.0, "rebuild": 0.0, "names": None}
+_counts: tuple[float, dict] | None = None
+_inflight = 0       # requests being served
+_polling = False    # the quote poller is mid-round
+
+
+def _want(job: tuple) -> None:
+    with _wanted_lock:
+        if len(_wanted) < ICON_WANTED_MAX:
+            _wanted.setdefault(job[1], job)
+
+
+def _known_symbols() -> set[str]:
+    return _symbols | EXTRA_SYMBOLS
+
+
+def _fill_jobs() -> list[tuple]:
+    """Everything still to look up. What is done is on disk, so a restart
+    carries on where it stopped."""
+    jobs = {}
+    for symbol in _known_symbols():
+        job = _picture(symbol).job
+        if job:
+            jobs[job[1]] = job
+    # Fund companies first (one icon covers hundreds of funds), then a stable
+    # shuffle, so a run of obscure warrants doesn't look like an outage.
+    return sorted(
+        jobs.values(),
+        key=lambda j: (j[0] == "web", hashlib.sha256(j[1].encode()).digest()),
+    )  # popped from the end
+
+
+def _icon_counts(max_age: float = 60) -> dict:
+    global _counts
+    if _counts and time.time() - _counts[0] < max_age:
+        return _counts[1]
+    out = {"ready": 0, "letters": 0, "left": 0}
+    for symbol in _known_symbols():
+        picture = _picture(symbol)
+        out["ready" if picture.path else "left" if picture.pending else "letters"] += 1
+    _counts = (time.time(), out)
+    return out
+
+
+def _log_tally(now: float) -> None:
+    if _tally["looked"] >= 100 or (_tally["looked"] and now - _tally["logged_at"] >= 3600):
+        c = _icon_counts()
+        print(
+            f"[icons] looked up {_tally['looked']}, found {_tally['found']}; "
+            f"ready {c['ready']}, letters {c['letters']}, left {c['left']}",
+            flush=True,
+        )
+        _tally.update(looked=0, found=0, logged_at=now)
+
+
+def _icon_step() -> float:
+    """Do at most one lookup; return the seconds to wait before the next call."""
+    now = time.time()
+    _log_tally(now)
+    while True:
+        with _wanted_lock:
+            if not _wanted:
+                break
+            job = _wanted.popitem(last=False)[1]
+        # While a service is refusing, drop it: the next request asks again.
+        if not _backed_off(job[0]) and _run_job(job) != "done":
+            return 1.0
+    # Without the security names, funds and same-company tickers can't be told
+    # apart, and lookups would be spent on icons the collection already has.
+    if ICON_FILL_SECONDS <= 0 or not any(name for name, _ in _names.values()):
+        return 1.0
+    if now < _fill_state["next"] or _inflight or _polling:
+        return 1.0
+    if _fill_state["names"] is not _names or (not _fill_queue and now >= _fill_state["rebuild"]):
+        _fill_queue[:] = _fill_jobs()
+        _fill_state.update(names=_names, rebuild=now + 600)
+    while _fill_queue:
+        job = _fill_queue.pop()
+        if not _backed_off(job[0]) and _run_job(job) != "done":
+            _fill_state["next"] = now + ICON_FILL_SECONDS
+            break
+    return 1.0
+
+
+async def _icon_loop() -> None:
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icons")
+    loop = asyncio.get_running_loop()
+    try:
+        while True:
+            try:
+                delay = await loop.run_in_executor(executor, _icon_step)
+            except Exception as exc:
+                print(f"[icons] filler error: {type(exc).__name__}: {exc}", flush=True)
+                delay = 60.0
+            await asyncio.sleep(delay)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 @app.get("/stocks/api/v1/health")
@@ -1193,6 +1338,7 @@ def health():
         "quote_poll_at": _quote_poll_at.isoformat() if _quote_poll_at else None,
         "quote_poll_ok": _quote_poll_ok,
         "market_open": _is_market_open(),
+        "icons": _icon_counts(),
     }
 
 
@@ -1224,6 +1370,14 @@ def get_stock(symbol: str, authorization: str = Header(default="")):
 
 
 STOCKS_MAX_SYMBOLS = 16
+
+
+def _safe_logo_version(symbol: str) -> str | None:
+    """An icon problem must never cost a device its quotes."""
+    try:
+        return _logo_version(symbol)
+    except Exception:
+        return None
 
 
 @app.get("/stocks/api/v1/stocks")
@@ -1289,6 +1443,7 @@ def get_stocks(
             "change_pct": by_symbol[s]["change_pct"],
             "closes":     by_symbol[s]["closes"],
             **{k: by_symbol[s].get(k) for k in _EXTENDED_FIELDS},
+            "logo":       _safe_logo_version(s),
         }
         for s in requested
         if s in by_symbol
@@ -1719,49 +1874,64 @@ def _test_logo_png() -> bytes:
     return buf.getvalue()
 
 
-LOGO_ALLOWED_SIZES = {32, 48, 64}
+LOGO_ALLOWED_SIZES = {32, 36, 48, 64}
+LOGO_FORMATS = {"png": "image/png", "rgb565a8": "application/octet-stream"}
+# A device waiting on a first lookup holds a server thread: only a few may.
+_inline_lookups = threading.BoundedSemaphore(3)
 
 
 @app.get("/stocks/api/v1/logo/{symbol}")
-async def get_logo(
+def get_logo(
     symbol: str,
     test: int = 0,
     size: int = 64,
+    fmt: str = Query("png", alias="format", description="png or rgb565a8."),
     authorization: str = Header(default=""),
 ):
     _auth(authorization)
     symbol = symbol.upper()
-    if not _is_allowed(symbol):
+    if not SYMBOL_PATTERN.fullmatch(symbol) or not _is_allowed(symbol):
         raise HTTPException(status_code=400, detail=f"unknown symbol: {symbol}")
     if size not in LOGO_ALLOWED_SIZES:
         raise HTTPException(
             status_code=400,
             detail=f"size must be one of {sorted(LOGO_ALLOWED_SIZES)}",
         )
+    if fmt not in LOGO_FORMATS:
+        raise HTTPException(status_code=400, detail="format must be png or rgb565a8")
     if test or os.getenv("STOCK_API_LOGO_TEST") == "1":
         data = _test_logo_png()
-        print(f"[logo] {symbol} test=1 bytes={len(data)} dims={LOGO_SIZE}x{LOGO_SIZE}")
+        if fmt == "rgb565a8":
+            img = Image.open(BytesIO(data)).resize((size, size))
+            data = icons.to_rgb565a8(img)
+        print(f"[logo] {symbol} test=1 bytes={len(data)}")
         return Response(
             content=data,
-            media_type="image/png",
+            media_type=LOGO_FORMATS[fmt],
             headers={"Cache-Control": "no-store"},
         )
-    path = await _ensure_logo(symbol)
-    if path is None:
-        raise HTTPException(status_code=404, detail=f"no logo for {symbol}")
-    # Derive (and cache) the requested size from the high-res master in one
-    # clean premultiplied downscale; serve the per-(symbol,size) file.
-    out_path = _logo_size_path(symbol, size)
-    if not out_path.exists():
-        async with _logo_lock(symbol):
-            if not out_path.exists():
-                with Image.open(path) as src:
-                    png = await asyncio.to_thread(_fit_square, src.convert("RGBA"), size)
-                out_path.write_bytes(png)
-    return FileResponse(
-        out_path,
-        media_type="image/png",
-        headers={"Cache-Control": "public, max-age=2592000, immutable"},
+
+    picture = _picture(symbol)
+    if picture.pending and _inline_lookups.acquire(blocking=False):
+        try:
+            _run_job(picture.job)
+        except Exception as exc:  # e.g. a full disk: serve the letter icon
+            print(f"[icons] {symbol}: {type(exc).__name__}", flush=True)
+        finally:
+            _inline_lookups.release()
+    elif picture.job:
+        _want(picture.job)
+    version, data, picture = _render_logo(symbol, size, fmt)
+    if picture.pending:
+        cache = "no-store"
+    elif picture.path is None:
+        cache = "public, max-age=86400"
+    else:
+        cache = "public, max-age=2592000"
+    return Response(
+        content=data,
+        media_type=LOGO_FORMATS[fmt],
+        headers={"Cache-Control": cache, "X-Logo-Version": version},
     )
 
 
@@ -1774,11 +1944,10 @@ def get_logos_manifest(
     out: dict[str, dict] = {}
     for raw in symbols.split(","):
         s = raw.strip().upper()
-        if not s or s in out:
+        if not s or s in out or not SYMBOL_PATTERN.fullmatch(s):
             continue
-        img_path, _ = _logo_paths(s)
         out[s] = {
             "url": f"/stocks/api/v1/logo/{s}",
-            "cached": img_path.exists(),
+            "cached": not _picture(s).pending,
         }
     return {"logos": out}

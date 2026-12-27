@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Pre-populate the logo cache for one or more tickers.
+"""Look up the icons of some tickers now instead of waiting for the filler.
 
 Usage:
     python scripts/fetch_logos.py AAPL IONQ NVDA
 
-Resolves each symbol through the same chain the API uses (override file
-→ yfinance .info website → Clearbit), writes normalized 64x64 PNGs to
-LOGO_CACHE_DIR, and reports which ones failed.
+Only tickers that neither an override nor the collection covers cause a
+network lookup. The result is kept in LOGO_CACHE_DIR.
 """
 from __future__ import annotations
 
@@ -25,30 +24,24 @@ def run(args: list[str]) -> int:
         print("usage: fetch_logos.py SYMBOL [SYMBOL ...]", file=sys.stderr)
         return 2
 
-    ok: list[str] = []
+    main._names = main._load_cached_symbols()  # for company and fund matches
     missing: list[str] = []
     for raw in args:
         sym = raw.strip().upper()
         if not sym:
             continue
-        img_path, miss_path = main._logo_paths(sym)
-        if img_path.exists():
-            print(f"  = {sym}: already cached at {img_path}")
-            ok.append(sym)
-            continue
-        png = main._resolve_master_sync(sym)
-        if png is None:
-            print(f"  - {sym}: NOT FOUND")
+        picture = main._picture(sym)
+        if picture.job:
+            main._run_job(picture.job)
+            picture = main._picture(sym)
+        if picture.path:
+            print(f"  + {sym}: {picture.path}")
+        else:
+            print(f"  - {sym}: {'not reachable' if picture.pending else 'letter icon'}")
             missing.append(sym)
-            continue
-        img_path.write_bytes(png)
-        miss_path.unlink(missing_ok=True)
-        print(f"  + {sym}: {len(png)} bytes -> {img_path}")
-        ok.append(sym)
 
-    print(f"\nDone: {len(ok)} cached, {len(missing)} missing.")
     if missing:
-        print(f"Missing: {', '.join(missing)}")
+        print(f"No picture: {', '.join(missing)}")
         return 1
     return 0
 

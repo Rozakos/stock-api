@@ -1,3 +1,7 @@
 {
-  "NVDA": "logo_overrides/NVDA.png"
+  "NVDA": "logo_overrides/NVDA.png",
+  "BNY": "collection:BK",
+  "HIG": "site:thehartford.com",
+  "MS": "site:morganstanley.com",
+  "CPA": "site:copaair.com"
 }

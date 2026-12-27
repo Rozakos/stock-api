@@ -108,4 +108,5 @@ def test_crypto_logo_preferred_over_equity_path(monkeypatch):
         raise AssertionError("equity logo path must not run for crypto")
 
     monkeypatch.setattr(main, "_ticker_domain", boom)
-    assert main._best_source_image("BTC-USD") is sentinel
+    assert main._picture("BTC-USD").job[0] == "coingecko"
+    assert main._lookup_image("coingecko", "BTC-USD") is sentinel

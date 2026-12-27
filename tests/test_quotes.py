@@ -105,9 +105,9 @@ def test_stocks_batch_basic_shape_and_order(monkeypatch):
     body = r.json()
     assert [q["symbol"] for q in body["quotes"]] == ["AMD", "NVDA"]  # order preserved
     q = body["quotes"][0]
-    # the four core fields + the additive extended-hours fields
+    # the four core fields + the additive extended-hours fields + the logo
     assert set(q.keys()) == {
-        "symbol", "last", "change_pct", "closes",
+        "symbol", "last", "change_pct", "closes", "logo",
         "market_state", "pre_market", "pre_market_change_pct",
         "post_market", "post_market_change_pct",
     }
