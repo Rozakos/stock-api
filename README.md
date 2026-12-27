@@ -30,7 +30,7 @@ ESP8266 ──HTTPS──▶ Cloudflare ──tunnel──▶ stock-api (FastAPI
   hours, retained 30 days. Queryable via `GET /history/{symbol}?days=N`.
 - **Crypto** — symbols with a `-USD` suffix (`BTC-USD`, `ETH-USD`, `SOL-USD`,
   …) route to **CoinGecko** instead of yfinance, end-to-end: quotes, history,
-  and logos (Yahoo has no crypto icons). 24/7, with true rolling-24h change.
+  and icons (Yahoo has no crypto icons). 24/7, with true rolling-24h change.
   Equities are untouched. Works keyless; set `COINGECKO_API_KEY` for higher
   rate limits. See [Crypto](#crypto).
 - **Range history** — `GET /history/{symbol}?range=…` returns longer windows
@@ -38,6 +38,9 @@ ESP8266 ──HTTPS──▶ Cloudflare ──tunnel──▶ stock-api (FastAPI
   server-cached with TTLs tuned per range. An optional `&limit=N` downsamples
   the series server-side so memory-constrained clients (ESP32) never have to
   parse a multi-thousand-point `max` response.
+- **Icons** — every ticker has a picture made for a dark screen, served by
+  this server as PNG or raw RGB565+alpha. See
+  [Icons](#get-logosymbol-and-get-logos).
 
 ## API
 
@@ -97,8 +100,8 @@ keeping the keep-alive connection free for history taps.
 
 ```json
 {"quotes": [
-  {"symbol": "AMD", "last": 488.45, "change_pct": 7.97, "closes": [..]},
-  {"symbol": "NVDA", "last": 204.87, "change_pct": 2.22, "closes": [..]}
+  {"symbol": "AMD", "last": 488.45, "change_pct": 7.97, "closes": [..], "logo": "1f551e67"},
+  {"symbol": "NVDA", "last": 204.87, "change_pct": 2.22, "closes": [..], "logo": null}
 ]}
 ```
 
@@ -107,14 +110,19 @@ keeping the keep-alive connection free for history taps.
   (oldest→newest), plus the extended-hours fields `market_state`,
   `pre_market`, `pre_market_change_pct`, `post_market`,
   `post_market_change_pct` (see `/stock` above). No `cached`/`stale`/`prev`/
-  `change` — kept minimal for embedded buffers (~3 KB for 16 symbols).
+  `change` — kept minimal for embedded buffers (~3.7 KB for 16 symbols).
+- `logo` is 8 lowercase hex digits: the version of the picture
+  `/logo/{symbol}` returns now. It changes only when the picture changes, so a
+  device fetches an icon once per version. `null` means the server is still
+  looking for the icon for the first time; ask again later. The field costs no
+  network or image work.
 - Served from the **same cache + background poller** as `/stock/{symbol}`;
   every requested symbol joins the poller's active working set. Cache misses
   are fetched in **one** batched Yahoo round-trip.
 - **Unknown or failed symbols are omitted** from `quotes` — one bad ticker
   never fails the whole request. Order follows the request; duplicates and
   case are normalized.
-- **Max 16 symbols**; more returns `400`. A 16-symbol response is ~1.5 KB
+- **Max 16 symbols**; more returns `400`. A 16-symbol response is ~3.7 KB
   (well under a 24 KB client buffer). Plain compact `JSONResponse` with a
   `Content-Length` header (no chunked transfer-encoding).
 
@@ -242,73 +250,80 @@ in-field ESP8266 firmware until it migrates to `range=`.
 
 ### `GET /logo/{symbol}` and `GET /logos`
 
-Serves cached ticker logos so devices don't need to embed every PNG in
-firmware flash. Both endpoints require the bearer token.
+One icon per ticker, made for a dark screen (`#16202D`). Both endpoints
+require the bearer token.
 
-**`GET /logo/{symbol}`** returns a 64×64 PNG. Symbol is case-insensitive.
-On a miss, the server resolves the logo on the fly through this chain:
+**`GET /logo/{symbol}?size=36&format=rgb565a8`**
 
-1. Manual override in `logo_sources.json` — `{ "IONQ": "https://..." }`.
-   Useful for symbols where auto-resolution returns something wrong or
-   ugly (e.g. a halftone/dotted favicon). An override is trusted and
-   short-circuits the yfinance lookup. A value may be a full URL
-   (`http(s)://`, `file://`) or a **repo-relative path** to a committed
-   asset (e.g. `"NVDA": "logo_overrides/NVDA.png"`) — handy for pinning a
-   clean high-res brand mark that won't change out from under you.
-2. **Brandfetch** (if `BRANDFETCH_CLIENT_ID` is set) — the transparent
-   high-res `symbol` from Brandfetch's Logo Link CDN, keyed by the company
-   domain. This is the broad-coverage high-quality source for the whole
-   universe. Brandfetch serves a fixed "B" placeholder for brands with no
-   real symbol (rejected by sha256), and opaque assets are skipped to keep
-   the alpha clean — so a miss here falls through to the favicons below.
-3. The company website from `yfinance.Ticker(symbol).info["website"]`,
-   resolved to a logo via DuckDuckGo's `icons.duckduckgo.com/ip3/{domain}.ico`
-   and Google's `s2/favicons?domain={domain}&sz=256`. Both candidates are
-   fetched and the one that decodes to the **largest native resolution**
-   wins (rather than first-hit), and for multi-size `.ico` files the largest
-   embedded frame is selected.
-4. If the best logo found is unusably small (native max-dimension below
-   `LOGO_MIN_NATIVE`, default 32px), a clean **monogram** is generated
-   instead — a rounded tile in a deterministic per-symbol color with the
-   ticker in white bold.
-5. If nothing resolves at all, the symbol is remembered as a "miss" for 24h
-   to avoid retry storms, and the endpoint returns `404 {"detail": "no
-   logo for X"}` (unchanged).
+| Parameter | Values | Meaning |
+|---|---|---|
+| `size` | `32`, `36`, `48`, `64` (default) | Width and height in pixels. |
+| `format` | `png` (default), `rgb565a8` | See below. |
+| anything else | | Ignored, so `?v=1f551e67` is fine. |
 
-The resolved image is stored as a **high-resolution master** (the source's
-native resolution, capped at 256px, alpha-trimmed) in `LOGO_CACHE_DIR` as
-`{symbol}.png`. Keeping the master high-res means a small served size is a
-single clean downscale from the best available pixels, not a re-downscale of
-an already-shrunk 64px image.
+- `png`: an RGBA PNG with a small margin (the icon fills 94 %).
+- `rgb565a8`: `application/octet-stream` of exactly `size*size*3` bytes:
+  `size*size` pixels RGB565 little-endian, rows top to bottom, then
+  `size*size` alpha bytes. No margin; the device adds its own.
+- Response header `X-Logo-Version`: the same 8 digits as `logo` in `/stocks`.
+- `400` for an unknown symbol, size or format. A known ticker always gets an
+  icon.
 
-**`?size=` query parameter** — accepts `32`, `48`, or `64` (default `64`);
-anything else returns `400`. Each size is rendered **once** from the master
-in a single premultiplied-alpha Lanczos downscale — premultiplication keeps
-semi-transparent edges true to the logo's color instead of bleeding toward
-black (no dark halos) — centered on a transparent square at
-`LOGO_CONTENT_RATIO` (94%) fill, encoded as an optimized RGBA PNG (typically
-1–3 KB). The result is cached per `(symbol, size)` on disk as
-`{symbol}.{size}.png` and served with
-`Cache-Control: public, max-age=2592000, immutable`, so the device (and
-Cloudflare, if you configure it to ignore the auth header on this path) can
-cache aggressively. The ESP32 CYD firmware uses `?size=48` to keep lodepng's
-allocation inside its largest free block after WiFi+TLS; sizes never exceed
-64px so the device's PNG-decode memory budget is respected.
+**Which picture** (the first that exists):
 
-> **Changing the pipeline?** The master and per-size variants are cached on
-> disk and never auto-invalidated. After changing resolution/resize logic,
-> clear the cache so logos rebuild: `rm -f "$LOGO_CACHE_DIR"/*.png` (see
-> "pre-warm" below). Existing low-res masters otherwise keep being served.
+1. `logo_sources.json`: a URL, a repo-relative file,
+   `"collection:TICKER"` or `"site:domain"`.
+2. The icon collection on the server (`data/icons`): the ticker itself; the
+   same company's other ticker (share classes, preferreds, warrants, units,
+   notes); for funds, the fund company (`fund_issuers.json`).
+3. Crypto (`-USD`): the CoinGecko coin image.
+4. The icon the company publishes on its own website (domain from yfinance):
+   apple-touch-icon or web manifest icon, else the largest favicon, else the
+   DuckDuckGo / Google favicon services. At least 32 px.
+5. A letter icon drawn by the server. It looks for a real one again after
+   30 days.
 
-**`?test=1` diagnostic mode** — bypasses the resolver and cache and
-returns a synthetic 64×64 RGBA PNG (red background, green diagonal,
-blue center dot, `Cache-Control: no-store`). Exists to separate
-firmware-side PNG render bugs from logo-content/contrast issues. Can
-also be forced server-wide with env `STOCK_API_LOGO_TEST=1`.
+A fund does **not** take the collection file named after its own ticker unless
+that ticker is in `etf_exact`: fund tickers are often reused and the file
+still shows the previous company. Wrong or ugly icon? Add an override.
+
+**On a dark screen:** transparent marks are trimmed and centred; pictures with
+their own background fill the square with rounded corners; mostly near-black
+marks sit on a white tile; marks with both black and white parts get a thin
+light rim around the black parts.
+
+**Filling.** A background loop looks up the remaining tickers, one every
+`ICON_FILL_SECONDS` (about two days for all). Tickers a device asks for go
+first. It pauses for 15 minutes to 6 hours when Yahoo or CoinGecko refuse, and
+results are kept in `LOGO_CACHE_DIR`, so a restart carries on where it was.
+`/health` shows the progress.
+
+**Get or refresh the collection** (about 100 MB, safe to repeat, e.g.
+monthly; the running service notices by itself):
+
+```bash
+.venv/bin/python scripts/update_icons.py
+```
+
+To look up a few icons right now:
+
+```bash
+.venv/bin/python scripts/fetch_logos.py AAPL IONQ NVDA
+```
+
+**Credit.** The collection is [NVSTly icons](https://github.com/nvstly/icons).
+The repository states no licence for the project as a whole, and its
+`ticker_icons/LICENSE` file names CC BY-NC-SA 4.0 (Trade Hub Development).
+For that reason no icon from it is in this repository; the script downloads it
+onto the server. Company logos belong to their owners.
+
+**`?test=1` diagnostic mode** — skips the icons and returns a synthetic
+picture (red background, green diagonal, blue centre dot,
+`Cache-Control: no-store`) to separate firmware rendering bugs from icon
+content. Also forced by `STOCK_API_LOGO_TEST=1`.
 
 **`GET /logos?symbols=AAPL,IONQ,NVDA`** returns a JSON manifest without
-fetching anything — handy for the device to check which logos it can
-download cheaply:
+fetching anything. `cached` is true when the icon is ready:
 
 ```json
 {
@@ -317,21 +332,6 @@ download cheaply:
     "IONQ": { "url": "/stocks/api/v1/logo/IONQ", "cached": false }
   }
 }
-```
-
-To pre-warm the cache from the command line:
-
-```bash
-.venv/bin/python scripts/fetch_logos.py AAPL IONQ NVDA TSLA
-```
-
-Logo normalization is applied only when a logo is first fetched. If the
-normalization logic changes, remove existing cached PNGs before pre-warming
-again, otherwise `/logo/{symbol}` will keep serving the old files:
-
-```bash
-find "${LOGO_CACHE_DIR:-data/logos}" -maxdepth 1 -type f -name '*.png' -delete
-.venv/bin/python scripts/fetch_logos.py AAPL IONQ NVDA TSLA
 ```
 
 ### `GET /health`
@@ -353,7 +353,8 @@ No auth. Useful for uptime checks and seeing service state:
   "quote_poll_seconds": 60,
   "quote_poll_at": "2026-05-14T16:08:12.114390",
   "quote_poll_ok": true,
-  "market_open": true
+  "market_open": true,
+  "icons": {"ready": 8056, "letters": 214, "left": 4996}
 }
 ```
 
@@ -405,6 +406,7 @@ cp .env.example .env
 # edit .env: set API_SECRET (token_hex(24)), DATABASE_URL if you want history
 sudo cp stock-api.service /etc/systemd/system/
 sudo systemctl daemon-reload
+.venv/bin/python scripts/update_icons.py    # the icon collection
 sudo systemctl enable --now stock-api
 ```
 
@@ -444,10 +446,11 @@ If you're fronting with nginx instead, see `nginx.conf.snippet`.
 | `QUOTE_ACTIVE_WINDOW_SECONDS` | 900 | A symbol stays in the poller's working set this long after it was last requested. |
 | `QUOTE_MAX_ACTIVE` | 1000 | Cap on the working set. The most recently requested symbols win; the rest fall back to on-demand fetch. |
 | `QUOTE_BATCH_SIZE` | 100 | Symbols per `yf.download` batch (one Yahoo round-trip). |
-| `LOGO_CACHE_DIR` | `data/logos` | Where resolved logos are stored as 64×64 PNGs. Relative paths are resolved from the project root. |
-| `LOGO_OVERRIDES_FILE` | `logo_sources.json` | JSON map of `TICKER -> logo URL` to override the auto-resolution chain. |
-| `LOGO_MIN_NATIVE` | 32 | If the best resolved logo's native max-dimension is below this, serve a generated monogram instead. |
-| `BRANDFETCH_CLIENT_ID` | (empty) | Brandfetch Logo Link client ID. If set, the transparent high-res Brandfetch symbol is used as a logo source ahead of the favicon fallbacks. |
+| `ICON_DIR` | `data/icons` | The downloaded icon collection (`scripts/update_icons.py`). |
+| `ICON_FILL_SECONDS` | 30 | Seconds between background icon lookups. `0` turns the background filling off (asked-for icons are still looked up). |
+| `LOGO_CACHE_DIR` | `data/logos` | Icons fetched from websites and CoinGecko, and notes on the ones not found. |
+| `LOGO_OVERRIDES_FILE` | `logo_sources.json` | JSON map of `TICKER -> URL, file, "collection:TICKER" or "site:domain"`. |
+| `LOGO_MIN_NATIVE` | 32 | Source pictures smaller than this are not used. |
 | `COINGECKO_API_KEY` | (empty) | CoinGecko Demo API key for crypto (`-USD`) quotes/history/logos. Optional — crypto works keyless but the free tier is heavily rate-limited; a key raises the limit. |
 
 The on-disk file `symbols.cache.json` stores the last fetched symbol universe
@@ -493,13 +496,12 @@ identical to equities, so **the device needs no changes**.
   `session_open`/`session_close` (24/7). **The free/Demo tier caps history at
   365 days**, so `5y`/`max` are clamped to a year. `&limit=N` downsampling
   still applies.
-- **Logos** (`/logo`) — the CoinGecko coin image (a transparent ~250px mark)
-  feeds the same high-res-master pipeline; a manual override still wins, and a
-  miss falls back to a monogram. This is the gap Yahoo can't fill.
+- **Icons** (`/logo`) — the CoinGecko coin image; a manual override still
+  wins, and a miss gives a letter icon. This is the gap Yahoo can't fill.
 
 Set `COINGECKO_API_KEY` (free Demo key) for higher rate limits; it works
 keyless otherwise, but the public tier is tight and rate-limited crypto
-requests degrade gracefully (omitted quote / empty history / monogram), never
+requests degrade gracefully (omitted quote / empty history / letter icon), never
 a 5xx.
 
 ## Scaling
@@ -534,7 +536,7 @@ Two deliberate boundaries:
 
 ## Tests
 
-A smoke test in `tests/` exercises every `range=` value against the live
+`tests/test_logos.py` covers the icons offline. A smoke test in `tests/` exercises every `range=` value against the live
 service plus a couple of regression checks. `tests/test_quotes.py` unit-tests
 the quote payload builder and the active-set registry offline (no network).
 

@@ -48,6 +48,10 @@ posterity in case the edge ever changes.
 ├── README.md            ← user-facing setup + API ref
 ├── AGENTS.md            ← this file (design notes)
 ├── main.py              ← FastAPI app
+├── icons.py             ← which icon, how it looks, website icons
+├── fund_issuers.json    ← fund company name prefix → collection ticker / domain
+├── logo_sources.json    ← hand-made icon overrides
+├── scripts/             ← update_icons.py (collection), fetch_logos.py
 ├── test_client.py       ← mimics what the ESP8266 does (sparkline mode too)
 ├── requirements.txt
 ├── .env                 ← API_SECRET, DATABASE_URL, ...  (never commit)
@@ -57,7 +61,8 @@ posterity in case the edge ever changes.
 ├── nginx.conf.snippet   ← legacy / reference only
 ├── requirements-dev.txt ← pytest + requests
 ├── tests/               ← pytest smoke tests against the live service
-└── symbols.cache.json   ← persisted universe (gitignored, self-heals)
+├── data/icons, data/logos  ← icon collection and fetched icons (gitignored)
+└── symbols.cache.json   ← universe with names and ETF flags (gitignored)
 ```
 
 Flat layout — the service is small enough not to need subdirectories.
@@ -92,8 +97,9 @@ its single keep-alive connection, so history taps queued behind quote
 fetches. `GET /stocks?symbols=AMD,NVDA,AAPL` →
 `{"quotes": [{"symbol","last","change_pct","closes"}, …]}`.
 
-- Entries carry **exactly** the field names/types of `/stock/{symbol}`
-  (`symbol`, `last`, `change_pct`, 5-point `closes`) and nothing else — the
+- Entries carry the field names/types of `/stock/{symbol}` (`symbol`, `last`,
+  `change_pct`, 5-point `closes`, extended hours) plus `logo` (see Icons) and
+  nothing else — the
   firmware's cJSON parser reads them verbatim, and dropping `prev`/`change`/
   `cached`/`stale` keeps the response inside the device's 24 KB buffer
   (~1.5 KB for 16 symbols, compact `JSONResponse` with `Content-Length`).
@@ -148,11 +154,11 @@ shapes are identical to equities, so the firmware is unchanged.
 - **History**: `_fetch_crypto_range` → `/coins/{id}/market_chart`. No session
   bounds. **Free/Demo tier caps history at 365 days** (error 10012 beyond),
   so `CRYPTO_RANGE_DAYS` clamps `5y`/`max` to 365.
-- **Logos**: `_coingecko_logo_image` (transparent ~250px) feeds the normal
-  high-res-master pipeline; override still wins, miss → monogram.
+- **Icons**: `_coingecko_logo_image` (transparent ~250px); override still
+  wins, miss → letter icon.
 - **Key**: `COINGECKO_API_KEY` (optional Demo key, `x-cg-demo-api-key`
   header). Works keyless but the public tier is tightly rate-limited; all
-  CoinGecko calls are best-effort and degrade gracefully (omit/empty/monogram,
+  CoinGecko calls are best-effort and degrade gracefully (omit/empty/letter,
   never 5xx). `_crypto_ids` caches symbol→coin-id.
 
 ### `GET /history/{symbol}` — two modes
@@ -207,44 +213,48 @@ was either breaking the in-field firmware or shipping a new endpoint just
 for the new format. The asymmetry will disappear when the firmware moves
 to `range=` and `days=N` is removed.
 
-### `GET /logo/{symbol}` and `GET /logos`
+### Icons: `GET /logo/{symbol}`, `GET /logos`, `logo` in `/stocks`
 
-Serves a transparent RGBA PNG per ticker, cached on disk under
-`LOGO_CACHE_DIR`. Resolution order is: `logo_sources.json` override →
-Brandfetch Logo Link `symbol` (high-res, transparent; only if
-`BRANDFETCH_CLIENT_ID` is set, with its "B" placeholder rejected by sha256
-and opaque assets skipped) → the larger of the DuckDuckGo ip3 / Google s2
-favicons → a generated **monogram** tile when nothing usable resolves
-(source below `LOGO_MIN_NATIVE`, 32 px). The chosen source is stored as a
-high-res **master** `{SYM}.png` (native resolution capped at 256 px,
-alpha-trimmed). Total misses are remembered in a `{SYM}.miss.json` marker
-(24 h TTL) and return 404. `logo_sources.json` values may be full URLs or
-repo-relative paths to committed assets (e.g. `logo_overrides/NVDA.png`,
-how `NVDA` is pinned to a clean mark). `/logos?symbols=A,B,C` is the
-manifest endpoint — one URL + cache-status entry per symbol, no images.
-If the resolver/resize logic changes, delete cached `*.png` and let them
-rebuild (or pre-warm) so stale masters aren't served forever.
+Contract with the firmware (user-facing details in README):
 
-**`?size=` query parameter** — accepts `{32, 48, 64}`, default `64`,
-anything else 400s. Every size is derived from the high-res master in a
-single premultiplied-alpha LANCZOS downscale (premultiply avoids dark
-halos on transparent edges), centered on a transparent square at
-`LOGO_CONTENT_RATIO` fill, and cached per size as `{SYM}.{size}.png`.
-Because the master is now high-res (≤256 px) rather than 64×64, `size=64`
-is a derived render too — no longer byte-identical to the master file.
-Driven by the ESP32 CYD firmware: lodepng peaks ~60 KB transient for a
-64×64 RGBA decode, but the largest contiguous heap block after WiFi+TLS
-is ~40 KB — so the device requests `?size=48`; sizes never exceed 64 px.
+- `/stocks` quotes carry `logo`: 8 hex digits or `null` (first lookup still to
+  come). Computing it is names plus a few `stat()` calls, never network or
+  image work; an error there yields `null`, not a failed request.
+- `format=rgb565a8`: `size*size*2` bytes RGB565 LE, then `size*size` alpha.
+  No margin. Sizes 32/36/48/64. `X-Logo-Version` header on every icon.
+- The version is `sha256(RENDER_VERSION + source bytes)[:8]` (letter icons:
+  text and colour). **Raise `icons.RENDER_VERSION` whenever rendering changes**,
+  or devices keep their old pictures.
 
-**`?test=1` diagnostic mode** — `GET /logo/{symbol}?test=1` (or env
-`STOCK_API_LOGO_TEST=1`) skips the resolver and the cache and returns a
-synthetic 64x64 RGBA PNG: red background, green diagonal stripe, blue
-center dot, `Cache-Control: no-store`. Exists to isolate firmware-side
-PNG render bugs from logo-content/contrast issues. If the device renders
-the red/green/blue mark, the rendering path works and the real logos are
-a contrast problem; if not, the renderer (e.g. LVGL file-PNG) is the
-suspect, not the API. Remove or gate this if it ever becomes load-bearing
-in production traffic.
+Where the picture comes from is `_picture()` in `main.py` and
+`Catalog.choose()` in `icons.py`: override → collection (own ticker, same
+company, fund company) → CoinGecko → company website → letter. Matching rules
+that exist for a reason, each with a test:
+
+- Company match needs the identical company part of the security name, and two
+  plain common stocks under one name are treated as two companies (FBP / FBNC).
+- Funds don't take their own-ticker file (reused tickers) unless in
+  `etf_exact`. New entries there must be checked by eye, like issuer pairs.
+- Fund company rules apply only to ETFs and names containing Fund/ETF/ETN
+  (Fidelity National Financial is not a Fidelity fund).
+- Dotless class files (BRKA) only for `.A/.B/.K/.V` suffixes.
+
+Known collection errors are overridden in `logo_sources.json` (BNY, HIG, MS,
+CPA). Rendering is done per request from the source and cached in memory
+(`_rendered`); nothing rendered is written to disk.
+
+**Filler loop** (`_icon_loop` → `_icon_step`): one thread of its own, so it
+never takes the quote poller's threads. Asked-for icons first (about one a
+second), then one unknown ticker every `ICON_FILL_SECONDS` while no request is
+being served and the poller is idle. A refusal (429/403), or five lookups in a
+row with no answer, pauses that service for 15 min, doubling to 6 h. Results
+are files in `LOGO_CACHE_DIR` (`{SYM}.web.png`, `_site_{domain}.web.png`, or
+`{stem}.miss.json` with `retry_at`: 30 days, shorter after a failure), so a
+restart resumes. It logs one `[icons]` line per 100 lookups or per hour.
+
+The collection is replaced by `scripts/update_icons.py` through a symlink
+swap (`data/icons` → `data/icons.d/…`). Its licence is unclear (see README),
+so never commit files from it.
 
 ### `GET /health`
 
@@ -256,6 +266,7 @@ No auth. Exposes:
 - `active_symbols`, `quote_poll_seconds`, `quote_poll_at`, `quote_poll_ok`
   — live-quote poller state (working-set size + last run)
 - `market_open` — am I currently in US RTH?
+- `icons` — `{"ready", "letters", "left"}` over all known tickers (cached 60 s)
 
 ### `POST /tokens`, `GET /tokens`, `DELETE /tokens/{id}` — device keys
 
@@ -367,6 +378,10 @@ The unraid box already runs Postgres and is the natural place to put
 persistent data on this network. If the LAN box is unreachable at startup,
 history simply disables itself (`_pool = None`) and the live quote endpoint
 runs untouched. `/history` returns 503 in that mode.
+
+A database that is down at start is retried every 30 s (`_db_loop`) until it
+answers; once open, the pool reconnects by itself. A request waits at most
+5 s for a connection.
 
 ---
 
